@@ -1,0 +1,2 @@
+# 仅在使用 --excel-output 导出 .xlsx 时需要安装
+openpyxl>=3.1.0
