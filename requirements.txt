@@ -1,2 +1,1 @@
-# 仅在使用 --excel-output 导出 .xlsx 时需要安装
-openpyxl>=3.1.0
+# 本脚本仅使用 Python 标准库，无需安装第三方依赖

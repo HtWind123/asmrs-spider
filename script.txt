@@ -1,0 +1,41 @@
+# asmr_hot_rank.py — 从 asmr.one 拉取作品列表并下载到本地
+#
+# 依赖：Python 3，仅用标准库，无需 pip install
+# 环境变量（可选）：
+#   ASMR_API_BASE      API 根地址，如 https://api.asmr-300.com
+#   ASMR_USER          登录用户名（默认 guest）
+#   ASMR_PASSWORD      登录密码（默认 guest）
+#   ASMR_INSECURE_SSL  设为 1/true/yes 时跳过 SSL 校验
+#
+# 输出：默认保存到 downloads/{RJ号}/…
+#   - 作品信息.txt、_work.json、_cover.jpg
+#   - 音轨/字幕等按站点目录树落盘；已存在文件默认跳过
+
+# ── 热榜（默认，不必加 --source）──
+python asmr_hot_rank.py -n 10
+
+# ── 全部作品（网站 All works，可排序、分页）──
+# 下载前 20 部（默认按发售日 release 降序，与网站一致）
+python asmr_hot_rank.py -n 20 --source all
+
+# 指定排序：dl_count / rating / price / create_date / id 等
+python asmr_hot_rank.py -n 50 --source all --order dl_count --sort desc
+
+# 从第 2 页开始、每页 100 条（page-size 最大 100）
+python asmr_hot_rank.py -n 200 --source all --page 2 --page-size 100
+
+# ── 只看不下 ──
+python asmr_hot_rank.py -n 10 --source all --list-only
+python asmr_hot_rank.py -n 10 --json          # 列表 JSON 输出到 stdout
+
+# ── 常用选项 ──
+python asmr_hot_rank.py -n 5 -o D:\asmr_downloads     # 指定输出目录
+python asmr_hot_rank.py -n 3 --no-include-non-audio     # 只要音频+字幕，不要图片/PDF
+python asmr_hot_rank.py -n 3 --no-cover                 # 不下载封面
+python asmr_hot_rank.py -n 3 --no-skip-existing         # 强制覆盖已存在文件
+python asmr_hot_rank.py -n 3 --fetch-sleep 0.5 --download-sleep 0.2   # 防限流间隔
+python asmr_hot_rank.py -n 3 --insecure-ssl             # SSL 证书问题时使用
+
+# --order 可选值（仅 --source all）：
+# create_date, rating, release, dl_count, price, rate_average_2dp,
+# review_count, id, nsfw, random
