@@ -36,6 +36,14 @@ python asmr_hot_rank.py -n 3 --no-skip-existing         # 强制覆盖已存在�
 python asmr_hot_rank.py -n 3 --fetch-sleep 0.5 --download-sleep 0.2   # 防限流间隔
 python asmr_hot_rank.py -n 3 --insecure-ssl             # SSL 证书问题时使用
 
-# --order 可选值（仅 --source all）：
-# create_date, rating, release, dl_count, price, rate_average_2dp,
-# review_count, id, nsfw, random
+# --order 可选值（仅 --source all；配合 --sort asc 升序 / desc 降序）：
+#   create_date        上架日期（作品被收录进 asmr.one 的时间）
+#   rating             用户评分
+#   release            发售日（DLsite 发售日期；默认排序，与网站 All works 一致）
+#   dl_count           本站下载次数（热门程度）
+#   price              价格（日元）
+#   rate_average_2dp   平均评分（保留两位小数）
+#   review_count       评论/评价条数
+#   id                 作品 ID（站内编号，大致按 RJ 先后）
+#   nsfw               内容分级（R18 / 一般向）
+#   random             随机顺序
