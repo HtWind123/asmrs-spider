@@ -765,6 +765,41 @@ def _download_timeout_sec(expected_size: Optional[int]) -> float:
     return 180.0
 
 
+_PROGRESS_MIN_BYTES = 1024 * 1024
+_PROGRESS_INTERVAL_SEC = 2.0
+
+
+def _format_bytes(n: int) -> str:
+    if n >= 1024**3:
+        return f"{n / 1024**3:.1f} GB"
+    if n >= 1024**2:
+        return f"{n / 1024**2:.1f} MB"
+    if n >= 1024:
+        return f"{n / 1024:.1f} KB"
+    return f"{n} B"
+
+
+def _should_show_download_progress(expected_size: Optional[int]) -> bool:
+    return expected_size is None or expected_size >= _PROGRESS_MIN_BYTES
+
+
+def _emit_download_progress(
+    dest_path: str,
+    downloaded: int,
+    total: Optional[int],
+    *,
+    final: bool = False,
+) -> None:
+    name = os.path.basename(dest_path)
+    if total and total > 0:
+        pct = min(100, downloaded * 100 // total)
+        msg = f"    ↓ {name}  {_format_bytes(downloaded)} / {_format_bytes(total)} ({pct}%)"
+    else:
+        msg = f"    ↓ {name}  {_format_bytes(downloaded)}"
+    pad = max(0, 100 - len(msg))
+    print(f"\r{msg}{' ' * pad}", end="\n" if final else "", file=sys.stderr, flush=True)
+
+
 def _download_headers(bearer_token: Optional[str] = None) -> Dict[str, str]:
     h = {
         "User-Agent": (
@@ -825,12 +860,29 @@ def download_file(
                         exp = int(hdr_len)
                     except ValueError:
                         pass
+                show_progress = log is not None and _should_show_download_progress(exp)
+                downloaded = 0
+                last_progress_at = 0.0
+                if show_progress:
+                    _emit_download_progress(dest_path, 0, exp)
+                    last_progress_at = time.monotonic()
                 with open(tmp_path, "wb") as fp:
                     while True:
                         chunk = resp.read(256 * 1024)
                         if not chunk:
                             break
                         fp.write(chunk)
+                        downloaded += len(chunk)
+                        if show_progress:
+                            now = time.monotonic()
+                            if (
+                                now - last_progress_at >= _PROGRESS_INTERVAL_SEC
+                                or (exp and exp > 0 and downloaded >= exp)
+                            ):
+                                _emit_download_progress(dest_path, downloaded, exp)
+                                last_progress_at = now
+                if show_progress:
+                    _emit_download_progress(dest_path, downloaded, exp, final=True)
             got = os.path.getsize(tmp_path)
             if exp is not None and exp > 0 and got != exp:
                 raise OSError(f"大小不符：本地 {got}，预期 {exp}")
@@ -855,6 +907,8 @@ def download_file(
         except OSError:
             pass
     if log and last_err:
+        if _should_show_download_progress(exp):
+            print(file=sys.stderr, flush=True)
         log(f"    下载失败: {os.path.basename(dest_path)} — {last_err}")
     return "failed"
 
