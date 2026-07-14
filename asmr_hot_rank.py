@@ -41,6 +41,8 @@ import urllib.parse
 import urllib.request
 from typing import Any, Dict, List, Optional, Set, Tuple
 
+DEFAULT_EXCLUDE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "excluded_source_ids.txt")
+
 DEFAULT_API_CANDIDATES = (
     os.environ.get("ASMR_API_BASE", "").strip().rstrip("/"),
     "https://api.asmr-300.com",
@@ -209,6 +211,25 @@ WORK_LIST_ORDERS = (
 )
 
 
+def load_excluded_source_ids(path: str) -> Set[str]:
+    """读取排除清单；每行一个 RJ 号，空行和 # 注释会被忽略。"""
+    excluded: Set[str] = set()
+    with open(path, "r", encoding="utf-8-sig") as fp:
+        for line_number, raw_line in enumerate(fp, start=1):
+            value = raw_line.split("#", 1)[0].strip().rstrip(",").strip().strip('"\'').upper()
+            if not value:
+                continue
+            if not re.fullmatch(r"RJ\d+", value):
+                raise ValueError(f"{path} 第 {line_number} 行不是有效 RJ 号: {value!r}")
+            excluded.add(value)
+    return excluded
+
+
+def normalized_source_id(work: Dict[str, Any]) -> str:
+    """返回便于比较的作品 RJ 号。"""
+    return str(work.get("source_id") or work.get("sourceId") or "").strip().upper()
+
+
 def fetch_works_catalog(
     api_base: str,
     bearer_token: str,
@@ -257,6 +278,7 @@ def fetch_work_list_pages(
     order: str,
     sort: str,
     insecure_ssl: bool,
+    exclude_source_ids=None,
     log=None,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """按 source 自动翻页拉取作品列表。source: popular | all"""
@@ -270,6 +292,8 @@ def fetch_work_list_pages(
     need = max(1, int(max_count))
     size = min(max(int(page_size), 1), 100)
     list_label = "热榜" if mode == "popular" else "全部作品"
+    excluded = {str(sid).strip().upper() for sid in (exclude_source_ids or ()) if str(sid).strip()}
+    excluded_count = 0
 
     while len(works) < need:
         if log:
@@ -296,7 +320,11 @@ def fetch_work_list_pages(
         batch = payload.get("works") or []
         if not batch:
             break
-        works.extend(batch)
+        accepted = [work for work in batch if normalized_source_id(work) not in excluded]
+        excluded_count += len(batch) - len(accepted)
+        works.extend(accepted)
+        if log and len(accepted) != len(batch):
+            log(f"  本页排除已入库作品 {len(batch) - len(accepted)} 部（累计 {excluded_count} 部）")
         pag = payload.get("pagination") or {}
         total = pag.get("totalCount")
         if len(batch) < size:
@@ -393,12 +421,18 @@ def fetch_tracks_tree(
 
 _SUBTITLE_EXTS = (".vtt", ".srt", ".lrc", ".ass", ".ssa", ".txt")
 _IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".svg")
-_AUDIO_EXTS = (".mp3", ".wav", ".flac", ".m4a", ".ogg", ".opus", ".aac", ".wma")
+_AUDIO_EXTS = (".mp3", ".flac", ".m4a", ".ogg", ".opus", ".aac", ".wma")
+_EXCLUDED_AUDIO_EXTS = (".wav",)
 
 
 def _url_basename(url: str) -> str:
     path = urllib.parse.urlparse(url or "").path
     return urllib.parse.unquote(path.rsplit("/", 1)[-1]).lower()
+
+
+def _item_basename(item: Dict[str, Any]) -> str:
+    """优先从 URL、其次从标题取得用于扩展名筛选的文件名。"""
+    return (_url_basename(str(item.get("url") or "")) or str(item.get("title") or "").rsplit("/", 1)[-1]).lower()
 
 
 def extract_download_url(node: Dict[str, Any]) -> str:
@@ -1022,11 +1056,13 @@ def collect_download_items(
 ) -> List[Dict[str, Any]]:
     audios, texts, images, others = categorize_flat_tracks(flat)
     items: List[Dict[str, Any]] = []
-    items.extend(audios)
+    # API 的 type=audio 并不代表格式在允许列表中；扩展名白名单才是最终依据。
+    items.extend(item for item in audios if _item_basename(item).endswith(_AUDIO_EXTS))
     items.extend(texts)
     if include_non_audio:
         items.extend(images)
-        items.extend(others)
+        # 某些 WAV 会被 API 标成 file/other，不能借“非音频附件”开关绕过排除。
+        items.extend(item for item in others if not _item_basename(item).endswith(_EXCLUDED_AUDIO_EXTS))
     return items
 
 
@@ -1387,6 +1423,11 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="从 asmr.one 拉取作品列表并下载到本地")
     parser.add_argument("-n", "--limit", type=int, default=50, help="下载多少部作品（默认 50）")
     parser.add_argument(
+        "--exclude-file",
+        default=DEFAULT_EXCLUDE_FILE,
+        help="已入库 RJ 号清单，每行一个（默认脚本目录下 excluded_source_ids.txt）",
+    )
+    parser.add_argument(
         "--source",
         choices=("popular", "all"),
         default="popular",
@@ -1466,6 +1507,10 @@ def main() -> None:
         parser.error("--max-retries 必须大于 0")
     if args.fetch_sleep < 0 or args.download_sleep < 0:
         parser.error("等待间隔不能为负数")
+    try:
+        excluded_source_ids = load_excluded_source_ids(args.exclude_file)
+    except (OSError, ValueError) as e:
+        parser.error(f"读取排除清单失败: {e}")
     set_request_retries(args.max_retries)
 
     def log(msg: str) -> None:
@@ -1493,6 +1538,7 @@ def main() -> None:
 
     src_label = "热榜" if args.source == "popular" else "全部作品"
     log(f"{src_label}翻页拉取，目标 {args.limit} 条…")
+    log(f"已从 {os.path.abspath(args.exclude_file)} 读取 {len(excluded_source_ids)} 个已入库 RJ 号")
     if args.source == "all" and log:
         log(f"  排序: order={args.order}, sort={args.sort}")
     try:
@@ -1506,6 +1552,7 @@ def main() -> None:
             order=args.order,
             sort=args.sort,
             insecure_ssl=args.insecure_ssl,
+            exclude_source_ids=excluded_source_ids,
             log=log,
         )
     except Exception as e:  # noqa: BLE001 — CLI 统一输出简洁错误

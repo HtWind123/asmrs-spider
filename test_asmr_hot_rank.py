@@ -132,5 +132,60 @@ class StorageTests(unittest.TestCase):
             )
 
 
+class WorkListTests(unittest.TestCase):
+    def test_exclusion_file_ignores_comments_blanks_quotes_and_duplicates(self):
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False) as fp:
+            fp.write('# comment\n"RJ123",\n\nrj456 # existing\nRJ123\n')
+            path = fp.name
+        try:
+            self.assertEqual(target.load_excluded_source_ids(path), {"RJ123", "RJ456"})
+        finally:
+            os.unlink(path)
+
+    def test_excluded_works_are_filtered_and_limit_is_filled(self):
+        pages = [
+            {"works": [{"source_id": "RJ1"}, {"source_id": "rj2"}]},
+            {"works": [{"sourceId": "RJ3"}, {"source_id": "RJ4"}]},
+        ]
+        with mock.patch.object(target, "fetch_popular", side_effect=pages) as fetch:
+            works, _ = target.fetch_work_list_pages(
+                "https://api.example",
+                "token",
+                source="popular",
+                start_page=1,
+                page_size=2,
+                max_count=2,
+                order="release",
+                sort="desc",
+                insecure_ssl=False,
+                exclude_source_ids={"RJ1", "RJ2"},
+            )
+
+        self.assertEqual([target.normalized_source_id(w) for w in works], ["RJ3", "RJ4"])
+        self.assertEqual(fetch.call_count, 2)
+
+
+class TrackFilteringTests(unittest.TestCase):
+    def test_wav_is_excluded_even_when_api_marks_it_as_audio(self):
+        flat = [
+            {"type": "audio", "title": "voice.wav", "url": "https://cdn.example/voice.wav"},
+            {"type": "audio", "title": "voice.mp3", "url": "https://cdn.example/voice.mp3?token=x"},
+        ]
+
+        items = target.collect_download_items(flat, include_non_audio=True)
+
+        self.assertEqual([item["title"] for item in items], ["voice.mp3"])
+
+    def test_wav_cannot_bypass_filter_as_non_audio_attachment(self):
+        flat = [
+            {"type": "file", "title": "voice.wav", "url": "https://cdn.example/voice.wav"},
+            {"type": "file", "title": "book.pdf", "url": "https://cdn.example/book.pdf"},
+        ]
+
+        items = target.collect_download_items(flat, include_non_audio=True)
+
+        self.assertEqual([item["title"] for item in items], ["book.pdf"])
+
+
 if __name__ == "__main__":
     unittest.main()
