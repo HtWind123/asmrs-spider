@@ -29,6 +29,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -648,15 +649,41 @@ def relative_path_for_item(item: Dict[str, Any], source_id: str) -> str:
     return sanitize_path_component(_url_basename(url) or "file")
 
 
+def safe_path_under(root: str, relative_path: str) -> Optional[str]:
+    """把相对路径限制在 root 内，拒绝被篡改 manifest 中的目录穿越路径。"""
+    if not relative_path or os.path.isabs(relative_path):
+        return None
+    root_abs = os.path.abspath(root)
+    candidate = os.path.abspath(os.path.join(root_abs, relative_path))
+    try:
+        if os.path.commonpath((root_abs, candidate)) != root_abs:
+            return None
+    except ValueError:
+        return None
+    return candidate
+
+
 MANIFEST_NAME = "_download_manifest.json"
 WORK_INFO_FILENAME = "作品信息.txt"
 
 
 def normalize_download_url(url: str) -> str:
+    """规范下载地址，但保留服务端鉴权/签名所需的查询参数。"""
     u = (url or "").strip()
     if not u:
         return ""
     p = urllib.parse.urlsplit(u)
+    if p.scheme.lower() not in ("http", "https") or not p.netloc:
+        return ""
+    return urllib.parse.urlunsplit((p.scheme.lower(), p.netloc, p.path, p.query, ""))
+
+
+def download_url_key(url: str) -> str:
+    """生成稳定的资源键；临时签名参数不应让同一 CDN 路径重复入 manifest。"""
+    normalized = normalize_download_url(url)
+    if not normalized:
+        return ""
+    p = urllib.parse.urlsplit(normalized)
     return urllib.parse.urlunsplit((p.scheme, p.netloc, p.path, "", ""))
 
 
@@ -737,24 +764,53 @@ def load_manifest(work_dir: str) -> Dict[str, Any]:
 
 def save_manifest(work_dir: str, manifest: Dict[str, Any]) -> None:
     path = os.path.join(work_dir, MANIFEST_NAME)
+    tmp_path = path + ".tmp"
     try:
-        with open(path, "w", encoding="utf-8") as fp:
+        with open(tmp_path, "w", encoding="utf-8") as fp:
             json.dump(manifest, fp, ensure_ascii=False, indent=2)
+            fp.flush()
+            os.fsync(fp.fileno())
+        os.replace(tmp_path, path)
     except OSError:
-        pass
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
 
 
-def cleanup_stale_part_files(work_dir: str) -> int:
-    n = 0
+def count_resumable_part_files(work_dir: str) -> int:
+    """统计可用于断点续传的临时文件；不再在启动时删除它们。"""
+    count = 0
     for root, _dirs, files in os.walk(work_dir):
         for name in files:
             if name.endswith(".part"):
-                try:
-                    os.remove(os.path.join(root, name))
-                    n += 1
-                except OSError:
-                    pass
-    return n
+                count += 1
+    return count
+
+
+def _content_range_total(value: Optional[str]) -> Optional[int]:
+    """解析 Content-Range 中的完整文件大小。"""
+    if not value:
+        return None
+    match = re.match(r"^bytes\s+(?:\d+-\d+|\*)/(\d+|\*)$", value.strip(), re.IGNORECASE)
+    if not match or match.group(1) == "*":
+        return None
+    try:
+        return int(match.group(1))
+    except ValueError:
+        return None
+
+
+def _content_range_start(value: Optional[str]) -> Optional[int]:
+    if not value:
+        return None
+    match = re.match(r"^bytes\s+(\d+)-\d+/(?:\d+|\*)$", value.strip(), re.IGNORECASE)
+    if not match:
+        return None
+    try:
+        return int(match.group(1))
+    except ValueError:
+        return None
 
 
 def _download_timeout_sec(expected_size: Optional[int]) -> float:
@@ -835,7 +891,8 @@ def download_file(
         return "failed"
     dest_path = os.path.normpath(dest_path)
     exp = expected_size
-    if exp is None or exp <= 0:
+    # 只有判断已有文件是否完整时才发 HEAD；新文件直接从 GET 响应头取大小。
+    if skip_existing and os.path.isfile(dest_path) and (exp is None or exp <= 0):
         exp = fetch_remote_size(url, bearer_token=bearer_token, insecure_ssl=insecure_ssl)
     if skip_existing and is_local_file_complete(dest_path, exp):
         return "skipped"
@@ -843,30 +900,64 @@ def download_file(
     if parent:
         os.makedirs(parent, exist_ok=True)
     tmp_path = dest_path + ".part"
+    if os.path.isfile(tmp_path) and exp and exp > 0:
+        try:
+            part_size = os.path.getsize(tmp_path)
+            if part_size > exp:
+                os.remove(tmp_path)
+            elif part_size == exp:
+                os.replace(tmp_path, dest_path)
+                return "ok"
+        except OSError:
+            pass
     dl_timeout = timeout if timeout is not None else _download_timeout_sec(exp)
     retries = max(1, _REQUEST_MAX_RETRIES)
     last_err: Optional[Exception] = None
     for attempt in range(retries):
         try:
-            req = urllib.request.Request(url, headers=_download_headers(bearer_token), method="GET")
+            resume_from = 0
+            try:
+                if os.path.isfile(tmp_path):
+                    resume_from = os.path.getsize(tmp_path)
+            except OSError:
+                resume_from = 0
+
+            headers = _download_headers(bearer_token)
+            if resume_from > 0:
+                headers["Range"] = f"bytes={resume_from}-"
+            req = urllib.request.Request(url, headers=headers, method="GET")
             ctx = _build_ssl_context(insecure_ssl)
             with urllib.request.urlopen(req, timeout=dl_timeout, context=ctx) as resp:
                 code = resp.getcode() or 200
                 if code >= 400:
                     raise urllib.error.HTTPError(url, code, None, resp.headers, None)
+                append = resume_from > 0 and code == 206
+                if resume_from > 0 and not append:
+                    # 服务端忽略 Range 时从头覆盖，避免把完整响应追加到临时文件。
+                    resume_from = 0
                 hdr_len = resp.headers.get("Content-Length")
-                if hdr_len and (exp is None or exp <= 0):
+                content_range = resp.headers.get("Content-Range")
+                if append and _content_range_start(content_range) != resume_from:
                     try:
-                        exp = int(hdr_len)
+                        os.remove(tmp_path)
+                    except OSError:
+                        pass
+                    raise OSError("服务端返回的 Content-Range 与本地断点不一致")
+                range_total = _content_range_total(content_range)
+                if range_total:
+                    exp = range_total
+                elif hdr_len and (exp is None or exp <= 0):
+                    try:
+                        exp = resume_from + int(hdr_len)
                     except ValueError:
                         pass
                 show_progress = log is not None and _should_show_download_progress(exp)
-                downloaded = 0
+                downloaded = resume_from
                 last_progress_at = 0.0
                 if show_progress:
-                    _emit_download_progress(dest_path, 0, exp)
+                    _emit_download_progress(dest_path, downloaded, exp)
                     last_progress_at = time.monotonic()
-                with open(tmp_path, "wb") as fp:
+                with open(tmp_path, "ab" if append else "wb") as fp:
                     while True:
                         chunk = resp.read(256 * 1024)
                         if not chunk:
@@ -886,14 +977,17 @@ def download_file(
             got = os.path.getsize(tmp_path)
             if exp is not None and exp > 0 and got != exp:
                 raise OSError(f"大小不符：本地 {got}，预期 {exp}")
-            if os.path.isfile(dest_path):
-                os.remove(dest_path)
             os.replace(tmp_path, dest_path)
             return "ok"
-        except Exception as e:  # noqa: BLE001
+        except urllib.error.HTTPError as e:
             last_err = e
-            if os.path.isfile(tmp_path):
+            if e.code == 416 and os.path.isfile(tmp_path):
+                total = _content_range_total(e.headers.get("Content-Range") if e.headers else None)
                 try:
+                    part_size = os.path.getsize(tmp_path)
+                    if total and part_size == total:
+                        os.replace(tmp_path, dest_path)
+                        return "ok"
                     os.remove(tmp_path)
                 except OSError:
                     pass
@@ -901,11 +995,19 @@ def download_file(
                 time.sleep(1.5 * (attempt + 1))
                 continue
             break
-    if os.path.isfile(dest_path) and not is_local_file_complete(dest_path, exp):
-        try:
-            os.remove(dest_path)
-        except OSError:
-            pass
+        except Exception as e:  # noqa: BLE001
+            last_err = e
+            # 超过预期大小说明临时文件不可续传；较小的 .part 保留给下一次 Range 请求。
+            if os.path.isfile(tmp_path) and exp and exp > 0:
+                try:
+                    if os.path.getsize(tmp_path) > exp:
+                        os.remove(tmp_path)
+                except OSError:
+                    pass
+            if attempt + 1 < retries:
+                time.sleep(1.5 * (attempt + 1))
+                continue
+            break
     if log and last_err:
         if _should_show_download_progress(exp):
             print(file=sys.stderr, flush=True)
@@ -957,7 +1059,7 @@ def _download_item_once(
             size = os.path.getsize(dest)
         except OSError:
             size = exp
-        manifest["files"][url] = {
+        manifest["files"][download_url_key(url)] = {
             "rel": rel.replace("\\", "/"),
             "size": size,
             "status": st,
@@ -998,9 +1100,9 @@ def download_one_work(
 
     work_dir = os.path.join(output_dir, sanitize_path_component(source_id))
     os.makedirs(work_dir, exist_ok=True)
-    stale = cleanup_stale_part_files(work_dir)
-    if stale and log:
-        log(f"  已清理 {stale} 个未完成的 .part 临时文件")
+    resumable = count_resumable_part_files(work_dir)
+    if resumable and log:
+        log(f"  发现 {resumable} 个未完成的 .part 文件，将尝试断点续传")
 
     manifest = load_manifest(work_dir)
 
@@ -1053,17 +1155,30 @@ def download_one_work(
     stats["dup"] = dup_n
     log(f"  {source_id} — {title[:40]}… 待下载 {len(items)} 个（去重 {dup_n}）")
 
-    used_paths: Set[str] = set()
+    path_owners: Dict[str, str] = {}
+    for saved_url, saved in manifest["files"].items():
+        if not isinstance(saved, dict):
+            continue
+        saved_rel = str(saved.get("rel") or "").replace("/", os.sep)
+        saved_dest = safe_path_under(work_dir, saved_rel)
+        if saved_dest:
+            path_owners[os.path.normcase(saved_dest)] = download_url_key(str(saved_url))
     pending: List[Tuple[Dict[str, Any], str, str, str]] = []
 
     def _plan_item(item: Dict[str, Any]) -> Optional[Tuple[str, str, str]]:
         url = normalize_download_url(str(item.get("url") or ""))
         if not url:
             return None
-        prev = manifest["files"].get(url)
+        resource_key = download_url_key(url)
+        prev = manifest["files"].get(resource_key)
         if prev and skip_existing:
             prev_rel = str(prev.get("rel") or "").replace("/", os.sep)
-            prev_dest = os.path.join(work_dir, prev_rel)
+            prev_dest = safe_path_under(work_dir, prev_rel)
+            if not prev_dest:
+                if log:
+                    log(f"    忽略 manifest 中的不安全路径: {prev_rel!r}")
+                prev = None
+        if prev and skip_existing:
             prev_size = prev.get("size")
             try:
                 prev_size = int(prev_size) if prev_size is not None else None
@@ -1075,12 +1190,31 @@ def download_one_work(
             dest = prev_dest
         else:
             rel = relative_path_for_item(item, source_id)
-            dest = os.path.normpath(os.path.join(work_dir, rel))
-            if dest in used_paths:
-                if log:
-                    log(f"    跳过路径冲突: {rel}")
+            dest = safe_path_under(work_dir, rel)
+            if not dest:
                 return None
-            used_paths.add(dest)
+
+        path_key = os.path.normcase(dest)
+        owner = path_owners.get(path_key)
+        if owner and owner != resource_key:
+            stem, ext = os.path.splitext(rel)
+            suffix = hashlib.sha256(url.encode("utf-8")).hexdigest()[:8]
+            rel = f"{stem}_{suffix}{ext}"
+            dest = safe_path_under(work_dir, rel)
+            if not dest:
+                return None
+            path_key = os.path.normcase(dest)
+            counter = 2
+            while path_key in path_owners and path_owners[path_key] != resource_key:
+                rel = f"{stem}_{suffix}_{counter}{ext}"
+                dest = safe_path_under(work_dir, rel)
+                if not dest:
+                    return None
+                path_key = os.path.normcase(dest)
+                counter += 1
+            if log:
+                log(f"    路径冲突，改存为: {rel}")
+        path_owners[path_key] = resource_key
         return rel, dest, url
 
     for item in items:
@@ -1088,10 +1222,15 @@ def download_one_work(
         if not planned:
             url = normalize_download_url(str(item.get("url") or ""))
             if url and skip_existing:
-                entry = manifest["files"].get(url)
+                entry = manifest["files"].get(download_url_key(url))
                 prev_rel = str((entry or {}).get("rel") or "").replace("/", os.sep)
-                prev_dest = os.path.join(work_dir, prev_rel) if prev_rel else ""
-                if entry and is_local_file_complete(prev_dest, entry.get("size")):
+                prev_dest = safe_path_under(work_dir, prev_rel) if prev_rel else None
+                prev_size = (entry or {}).get("size")
+                try:
+                    prev_size = int(prev_size) if prev_size is not None else None
+                except (TypeError, ValueError):
+                    prev_size = None
+                if entry and prev_dest and is_local_file_complete(prev_dest, prev_size):
                     stats["skipped"] = stats.get("skipped", 0) + 1
             continue
         rel, dest, url = planned
@@ -1238,6 +1377,13 @@ def format_rows(works: List[Dict[str, Any]], limit: int) -> str:
 
 
 def main() -> None:
+    # argparse 的 --help 会在 parse_args 内直接退出，因此必须提前设置编码。
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8")
+        except (AttributeError, OSError, ValueError):
+            pass
+
     parser = argparse.ArgumentParser(description="从 asmr.one 拉取作品列表并下载到本地")
     parser.add_argument("-n", "--limit", type=int, default=50, help="下载多少部作品（默认 50）")
     parser.add_argument(
@@ -1310,12 +1456,17 @@ def main() -> None:
         default=os.environ.get("ASMR_INSECURE_SSL", "").strip() in ("1", "true", "yes"),
     )
     args = parser.parse_args()
+    if args.limit < 1:
+        parser.error("--limit 必须大于 0")
+    if args.page < 1:
+        parser.error("--page 必须大于 0")
+    if args.page_size < 1:
+        parser.error("--page-size 必须大于 0")
+    if args.max_retries < 1:
+        parser.error("--max-retries 必须大于 0")
+    if args.fetch_sleep < 0 or args.download_sleep < 0:
+        parser.error("等待间隔不能为负数")
     set_request_retries(args.max_retries)
-    for stream in (sys.stdout, sys.stderr):
-        try:
-            stream.reconfigure(encoding="utf-8")
-        except (AttributeError, OSError, ValueError):
-            pass
 
     def log(msg: str) -> None:
         print(msg, file=sys.stderr, flush=True)
@@ -1344,18 +1495,22 @@ def main() -> None:
     log(f"{src_label}翻页拉取，目标 {args.limit} 条…")
     if args.source == "all" and log:
         log(f"  排序: order={args.order}, sort={args.sort}")
-    slice_works, data = fetch_work_list_pages(
-        used_base,
-        token,
-        source=args.source,
-        start_page=args.page,
-        page_size=min(max(args.page_size, 1), 100),
-        max_count=args.limit,
-        order=args.order,
-        sort=args.sort,
-        insecure_ssl=args.insecure_ssl,
-        log=log,
-    )
+    try:
+        slice_works, data = fetch_work_list_pages(
+            used_base,
+            token,
+            source=args.source,
+            start_page=args.page,
+            page_size=min(args.page_size, 100),
+            max_count=args.limit,
+            order=args.order,
+            sort=args.sort,
+            insecure_ssl=args.insecure_ssl,
+            log=log,
+        )
+    except Exception as e:  # noqa: BLE001 — CLI 统一输出简洁错误
+        log(f"获取{src_label}失败: {e}")
+        sys.exit(1)
     log(f"已收集 {len(slice_works)} 条作品")
 
     if args.json:
@@ -1363,13 +1518,14 @@ def main() -> None:
         print(json.dumps(out, ensure_ascii=False, indent=2))
 
     if args.list_only:
-        print(f"API: {used_base}")
-        pag = data.get("pagination") or {}
-        print(
-            f"分页: 第 {pag.get('currentPage', args.page)} 页 / "
-            f"每页 {pag.get('pageSize', args.page_size)} / 总计 {pag.get('totalCount', '?')} 条\n"
-        )
-        print(format_rows(slice_works, args.limit))
+        if not args.json:
+            print(f"API: {used_base}")
+            pag = data.get("pagination") or {}
+            print(
+                f"分页: 第 {pag.get('currentPage', args.page)} 页 / "
+                f"每页 {pag.get('pageSize', args.page_size)} / 总计 {pag.get('totalCount', '?')} 条\n"
+            )
+            print(format_rows(slice_works, args.limit))
         return
 
     stats = download_works(
@@ -1380,8 +1536,8 @@ def main() -> None:
         insecure_ssl=args.insecure_ssl,
         include_non_audio=args.include_non_audio,
         skip_existing=not args.no_skip_existing,
-        fetch_sleep=max(0.0, args.fetch_sleep),
-        download_sleep=max(0.0, args.download_sleep),
+        fetch_sleep=args.fetch_sleep,
+        download_sleep=args.download_sleep,
         download_cover=not args.no_cover,
         log=log,
     )
